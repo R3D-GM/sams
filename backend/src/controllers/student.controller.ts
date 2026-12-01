@@ -5,6 +5,39 @@ import { formatStudentId } from "../utils/helpers";
 import { studentScope, ownsStudentMembership } from "../utils/authz";
 import type { AuthRequest } from "../middleware/auth";
 
+/**
+ * Find the next free student number by looking at the HIGHEST existing
+ * studentId — not at how many rows exist. Counting rows breaks as soon as any
+ * student is deleted (count drops below the highest number in use, so
+ * count + 1 lands on an ID that already exists).
+ */
+async function nextStudentNumber(): Promise<number> {
+  const last = await prisma.student.findFirst({
+    orderBy: { studentId: "desc" },
+    select: { studentId: true },
+  });
+  const n = last ? parseInt(last.studentId.replace(/\D/g, ""), 10) : 0;
+  return (Number.isFinite(n) ? n : 0) + 1;
+}
+
+/**
+ * Runs `create` with a fresh studentId and retries if two requests raced and
+ * grabbed the same number (unique-constraint violation on studentId).
+ */
+async function withNextStudentId<T>(create: (studentId: string) => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const studentId = formatStudentId(await nextStudentNumber());
+    try {
+      return await create(studentId);
+    } catch (err: any) {
+      const target = Array.isArray(err?.meta?.target) ? err.meta.target : [];
+      if (err?.code === "P2002" && target.includes("studentId")) continue;
+      throw err;
+    }
+  }
+  throw Object.assign(new Error("Could not generate a unique student ID, please try again"), { status: 503 });
+}
+
 /** List students with search, filters and pagination — scoped to departments the caller can see. */
 export async function listStudents(req: AuthRequest, res: Response) {
   const page = Math.max(1, Number(req.query.page ?? 1));
@@ -153,20 +186,21 @@ export async function createStudent(req: AuthRequest, res: Response) {
     });
   }
 
-  const count = await prisma.student.count();
-  const student = await prisma.student.create({
-    data: {
-      fullName: data.fullName,
-      phone: data.phone,
-      universityDepartment: data.universityDepartment || null,
-      batch: data.batch,
-      gender: data.gender,
-      status: data.status,
-      studentId: formatStudentId(count + 1),
-      memberships: { create: departmentIds.map((departmentId) => ({ departmentId })) },
-    },
-    include: { memberships: { include: { department: true } } },
-  });
+  const student = await withNextStudentId((studentId) =>
+    prisma.student.create({
+      data: {
+        fullName: data.fullName,
+        phone: data.phone,
+        universityDepartment: data.universityDepartment || null,
+        batch: data.batch,
+        gender: data.gender,
+        status: data.status,
+        studentId,
+        memberships: { create: departmentIds.map((departmentId) => ({ departmentId })) },
+      },
+      include: { memberships: { include: { department: true } } },
+    }),
+  );
   res.status(201).json({ ...student, departments: student.memberships.map((m) => m.department) });
 }
 
@@ -280,7 +314,6 @@ export async function importStudents(req: AuthRequest, res: Response) {
   let created = 0;
   let linked = 0;
   let skipped = 0;
-  let count = await prisma.student.count();
   for (const row of rows) {
     const departmentIds = Array.isArray(row.departmentIds) && row.departmentIds.length
       ? row.departmentIds
@@ -299,19 +332,20 @@ export async function importStudents(req: AuthRequest, res: Response) {
       continue;
     }
 
-    count++;
-    await prisma.student.create({
-      data: {
-        fullName: parsed.data.fullName,
-        phone: parsed.data.phone,
-        universityDepartment: parsed.data.universityDepartment || null,
-        batch: parsed.data.batch,
-        gender: parsed.data.gender,
-        status: parsed.data.status,
-        studentId: formatStudentId(count),
-        memberships: { create: finalDepartmentIds.map((departmentId) => ({ departmentId })) },
-      },
-    });
+    await withNextStudentId((studentId) =>
+      prisma.student.create({
+        data: {
+          fullName: parsed.data.fullName,
+          phone: parsed.data.phone,
+          universityDepartment: parsed.data.universityDepartment || null,
+          batch: parsed.data.batch,
+          gender: parsed.data.gender,
+          status: parsed.data.status,
+          studentId,
+          memberships: { create: finalDepartmentIds.map((departmentId) => ({ departmentId })) },
+        },
+      }),
+    );
     created++;
   }
   res.json({ created, linked, skipped });
